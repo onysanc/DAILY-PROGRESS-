@@ -21,7 +21,7 @@
   .hidden{display:none!important}
   .scrollbar-none::-webkit-scrollbar{display:none}
   .disabled-checkbox{opacity:.35;cursor:not-allowed;filter:grayscale(100%)}
-  input[type=checkbox]{accent-color:#2563eb}
+  :where(input[type=checkbox]){accent-color:#2563eb}
   /* Sidebar: fixed width on desktop, collapses to 0; becomes a fixed overlay drawer on
      narrow/mobile viewports so it doesn't push the page content around. Toggled purely via
      the .sidebar-closed class from App.toggleSidebar() — see JS "Sidebar / hamburger" section. */
@@ -131,7 +131,7 @@
   .border-blue-700{border-color:var(--brand-700)!important}
   .ring-blue-400{--tw-ring-color:var(--brand-400)!important}
   .ring-blue-500,.focus\:ring-blue-500:focus{--tw-ring-color:var(--brand-500)!important}
-  input[type=checkbox]{accent-color:var(--brand-600)}
+  :where(input[type=checkbox]){accent-color:var(--brand-600)}
   .accent-blue-600{accent-color:var(--brand-600)!important}
 
   /* Focus visibility, tuned to the brand */
@@ -1775,6 +1775,11 @@ const WOPS_ROLE_STEPS = [
 Chart.register(ChartDataLabels);
 // ROLE_PERMISSIONS and TRUCK_CANCEL_ROLES are now dynamic per user from DB
 // Kept as runtime state on App.state.currentUser
+// Single app-wide timezone: Asia/Manila (UTC+8, no DST). Hour buckets, break windows and
+// "today" strings all use this instead of whatever timezone the browser happens to be in.
+const APP_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+// Durations shorter than this are treated as data-entry noise and left out of averages/leaderboards.
+const MIN_VALID_DURATION_MS = 5 * 60 * 1000;
 const MILESTONE_STEPS = ['pick', 'staging', 'pgi', 'invoiced', 'ds_printed', 'pulling', 'checking', 'loaded'];
 const MILESTONE_FLOW = ['pick_start', 'pick', 'staging', 'pgi', 'invoiced', 'ds_printed', 'pulling', 'checking', 'loaded'];
 const MILESTONE_LABELS = { pick_start: 'Start Pick', pick: 'End Pick', staging: 'Staging', pgi: 'PGI', invoiced: 'Invoiced', ds_printed: 'DS Printed', pulling: 'Pulling', checking: 'Checking', loaded: 'Loaded' };
@@ -2626,8 +2631,7 @@ const App = {
     this.renderAlertBanner();
   },
   async loadDispatches() {
-    const { data, error } = await supabaseClient.from('dispatches').select('*')
-      .eq('rdd_id', this.state.currentRddId).order('seq', { ascending: true });
+    const { data, error } = await this.fetchDispatchesPaged(this.state.currentRddId);
     if (error) { console.error(error); return; }
     this.state.dispatches = data;
     this.renderDispatches();
@@ -2653,21 +2657,49 @@ const App = {
   // dispatch currently loaded) crept past that cap. Paginating with
   // .range() guarantees every matching row is actually retrieved,
   // regardless of how large the result set grows.
-  async fetchAllRows(client, table, selectCols, inColumn, inValues, pageSize = 1000) {
+  // Also chunks the .in() list: a large list is sent in the URL and can blow past length limits.
+  async fetchAllRows(client, table, selectCols, inColumn, inValues, pageSize = 1000, chunkSize = 100) {
     const all = [];
     if (!inValues.length) return all;
-    let from = 0;
-    while (true) {
-      const { data, error } = await client.from(table)
-        .select(selectCols)
-        .in(inColumn, inValues)
-        .range(from, from + pageSize - 1);
-      if (error) { console.error(`WOPS ${table} lookup failed:`, error); break; }
-      all.push(...(data || []));
-      if (!data || data.length < pageSize) break; // last page was partial -> done
-      from += pageSize;
+    for (let i = 0; i < inValues.length; i += chunkSize) {
+      const chunk = inValues.slice(i, i + chunkSize);
+      let from = 0;
+      while (true) {
+        const { data, error } = await client.from(table)
+          .select(selectCols)
+          .in(inColumn, chunk)
+          .order(inColumn, { ascending: true })
+          .range(from, from + pageSize - 1);
+        if (error) { console.error(`WOPS ${table} lookup failed:`, error); break; }
+        all.push(...(data || []));
+        if (!data || data.length < pageSize) break; // last page was partial -> done
+        from += pageSize;
+      }
     }
     return all;
+  },
+  // Runs a query page-by-page so Supabase's silent ~1000-row cap never truncates results.
+  // makeQuery must return a FRESH query builder each call (it is re-run for every page)
+  // and should include a stable .order() so pages don't overlap or skip.
+  async fetchAllPaged(makeQuery, pageSize = 1000) {
+    const all = [];
+    let from = 0;
+    while (true) {
+      const { data, error } = await makeQuery().range(from, from + pageSize - 1);
+      if (error) return { data: null, error };
+      all.push(...(data || []));
+      if (!data || data.length < pageSize) break;
+      from += pageSize;
+    }
+    return { data: all, error: null };
+  },
+  // All dispatches (optionally for one RDD), fully paginated. Stable order: seq, then id.
+  fetchDispatchesPaged(rddId, cols = '*') {
+    return this.fetchAllPaged(() => {
+      let q = supabaseClient.from('dispatches').select(cols);
+      if (rddId) q = q.eq('rdd_id', rddId);
+      return q.order('seq', { ascending: true }).order('id', { ascending: true });
+    });
   },
   async buildWopsStatusMap(numbers) {
     const map = {};
@@ -3051,8 +3083,7 @@ const App = {
     }
     // Re-pull dispatches so the row display picks up the corrected bay
     // immediately, without needing a manual page refresh.
-    const { data, error: reloadErr } = await supabaseClient.from('dispatches').select('*')
-      .eq('rdd_id', this.state.currentRddId).order('seq', { ascending: true });
+    const { data, error: reloadErr } = await this.fetchDispatchesPaged(this.state.currentRddId);
     if (!reloadErr && data) { this.state.dispatches = data; this.renderDispatches(); this.renderRddSummary(); }
   },
   buildWopsSyncPayload(item) {
@@ -3340,6 +3371,13 @@ const App = {
     }
     return ts;
   },
+  // Pending-too-long threshold for a dispatch whose last completed milestone is `step` —
+  // the same per-milestone trigger point the alert banner uses (User Management settings).
+  stuckThresholdMs(step) {
+    const t = this.state.stuckPerStepThresholds || this.DEFAULT_STUCK_PER_STEP;
+    const cfg = t[step] || this.DEFAULT_STUCK_PER_STEP[step];
+    return ((cfg && cfg.threshold_minutes) || 30) * 60 * 1000;
+  },
   isDispatchStuck(d) {
     if (d.loaded_checked) return false;
     if (this.isDispatchStopped(d.id)) return false;
@@ -3348,7 +3386,7 @@ const App = {
       const step = STEPS_FLOW[i];
       if (d[`${step}_checked`]) {
         const ts = d[`${step}_timestamp`];
-        return !!(ts && (this.adjustedDurationMs(ts, Date.now()) || 0) > 30 * 60 * 1000);
+        return !!(ts && (this.adjustedDurationMs(ts, Date.now()) || 0) > this.stuckThresholdMs(step));
       }
     }
     return false;
@@ -3384,10 +3422,10 @@ const App = {
     const livePickPending = () => {
       if (!pickStep || pickStep.allDone) return null;
       if (pickStep.hasActiveWork && pickStep.log && pickStep.log.start_time) {
-        return { done: false, label: 'Pending to End Picking', elapsed: this.adjustedDurationMs(pickStep.log.start_time, Date.now()) };
+        return { done: false, label: 'Pending to End Picking', step: 'pick_start', elapsed: this.adjustedDurationMs(pickStep.log.start_time, Date.now()) };
       }
       if (pickStep.completedCount > 0 && d.created_at) {
-        return { done: false, label: 'Pending to Start Picking', elapsed: this.adjustedDurationMs(d.created_at, Date.now()) };
+        return { done: false, label: 'Pending to Start Picking', step: null, elapsed: this.adjustedDurationMs(d.created_at, Date.now()) };
       }
       return null;
     };
@@ -3399,7 +3437,7 @@ const App = {
           if (live) return live;
         }
         const ts = d[`${step}_timestamp`];
-        return { done: false, label: PENDING_LABELS[step] || '', elapsed: ts ? this.adjustedDurationMs(ts, Date.now()) : null };
+        return { done: false, label: PENDING_LABELS[step] || '', step, elapsed: ts ? this.adjustedDurationMs(ts, Date.now()) : null };
       }
     }
     // Nothing checked yet in this app — fall back to the live WOPS read
@@ -3407,7 +3445,7 @@ const App = {
     const live = livePickPending();
     if (live) return live;
     // Nothing checked yet — no milestone timestamp to measure from.
-    return { done: false, label: 'Pending to Start Picking', elapsed: null };
+    return { done: false, label: 'Pending to Start Picking', step: null, elapsed: null };
   },
   renderDispatches() {
     const syncBaysBtn = document.getElementById('sync-bays-btn');
@@ -3445,6 +3483,8 @@ const App = {
         visible = searched.filter(d => d[`${step}_checked`] && (!nextStep || !d[`${nextStep}_checked`]));
       }
     }
+    visible = this.applyDispatchSort(visible);
+    this.updateSortArrows();
     if (countEl) countEl.textContent = `${visible.length} of ${this.state.dispatches.length} shown`;
     this.updateFilterBadgeCounts();
     if (!visible.length) { emptyEl.textContent = q ? `No dispatches match “${q}”.` : 'No dispatches match this filter.'; emptyEl.classList.remove('hidden'); return; }
@@ -3614,7 +3654,7 @@ const App = {
                   </button>
                 </td>`;
       const pendingInfo = this.dispatchPendingInfo(d);
-      const stuckMs = 30 * 60 * 1000; // same "stuck" threshold isDispatchStuck() and the stuck alerts use
+      const stuckMs = this.stuckThresholdMs(pendingInfo.step); // per-milestone trigger point, same as the stuck alerts
       let pendingCellHtml;
       if (pendingInfo.done) {
         pendingCellHtml = `<span class="px-2 py-1 text-xs font-bold rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">✓ Completed</span>`;
@@ -3873,7 +3913,6 @@ const App = {
   exportStuckDispatchesCSV() {
     if (!this.hasPerm('export_data')) return alert('You do not have permission to export data. Ask an admin to grant it in User Management.');
     const now = Date.now();
-    const stuckMs = 30 * 60 * 1000;
     const STEPS_FLOW = ['pick_start','pick','staging','pgi','invoiced','ds_printed','pulling','checking','loaded'];
     const stuck = [];
     this.state.dispatches.filter(d => !d.loaded_checked).forEach(d => {
@@ -3883,7 +3922,7 @@ const App = {
           const ts = d[`${step}_timestamp`];
           if (ts) {
             const elapsed = this.adjustedDurationMs(ts, now);
-            if (elapsed > stuckMs) stuck.push({ d, step, elapsed });
+            if (elapsed > this.stuckThresholdMs(step)) stuck.push({ d, step, elapsed });
           }
           break;
         }
@@ -3926,11 +3965,11 @@ const App = {
       this.state.rdds.forEach(r => { rddMap[r.id] = r.rdd_date; });
       let disps;
       if (rddId === 'all') {
-        const { data, error } = await supabaseClient.from('dispatches').select('*');
+        const { data, error } = await this.fetchDispatchesPaged(null);
         if (error) throw error;
         disps = data || [];
       } else {
-        const { data, error } = await supabaseClient.from('dispatches').select('*').eq('rdd_id', rddId);
+        const { data, error } = await this.fetchDispatchesPaged(rddId);
         if (error) throw error;
         disps = data || [];
       }
@@ -4581,7 +4620,7 @@ const App = {
       const centerXPct = shape.x + (shape.w / 2);
       bucket = Math.max(0, Math.min(23, Math.floor((centerXPct / 100) * 24)));
     } else {
-      const h = new Date().getHours();
+      const h = this.hourInAppTz(Date.now());
       bucket = (h - 5 + 24) % 24;
     }
     const remark = text.toUpperCase();
@@ -5263,7 +5302,7 @@ const App = {
         const now = new Date();
         el.textContent = now.toLocaleTimeString('en-PH', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
       }
-      const h = new Date().getHours();
+      const h = this.hourInAppTz(Date.now());
       const bucket = (h - 5 + 24) % 24;
       if (bucket !== this.state.lastChartBucket && !document.getElementById('tab-analytics').classList.contains('hidden')) {
         this.renderChart();
@@ -5281,7 +5320,7 @@ const App = {
     const labels = this.getChartHourLabels();
     const bucketOf = (isoString) => {
       if (!isoString) return null;
-      const h = new Date(isoString).getHours();
+      const h = this.hourInAppTz(isoString);
       return (h - 5 + 24) % 24;
     };
     const nowBucket = bucketOf(new Date().toISOString());
@@ -5967,6 +6006,43 @@ const App = {
     this.updateFilterPillStyles(filter);
     this.renderDispatches();
   },
+  // Sorts a copy of the list by the column the user clicked. Empty values (unchecked
+  // milestones, no timestamp) always sink to the bottom regardless of direction.
+  applyDispatchSort(list) {
+    const col = this.state.sortCol;
+    if (!col) return list;
+    const dir = this.state.sortDir || 1;
+    const prioRank = p => (p === 'urgent' ? 2 : p === 'high' ? 1 : 0);
+    const keyOf = (d) => {
+      if (col === 'truck_type') return String(d.truck_type || '');
+      if (col === 'dispatch_number') return String(d.dispatch_number || '');
+      if (col === 'priority') return prioRank(d.priority);
+      if (col === 'progress') return Number(d.progress) || 0;
+      if (MILESTONE_FLOW.includes(col)) {
+        if (!d[`${col}_checked`]) return null;
+        const ts = d[`${col}_timestamp`];
+        return ts ? new Date(ts).getTime() : 0;
+      }
+      return null;
+    };
+    return [...list].sort((a, b) => {
+      const ka = keyOf(a), kb = keyOf(b);
+      let r;
+      if (ka === null && kb === null) r = 0;
+      else if (ka === null) return 1;
+      else if (kb === null) return -1;
+      else if (typeof ka === 'string') r = dir * ka.localeCompare(kb, undefined, { numeric: true });
+      else r = dir * (ka - kb);
+      return r || ((a.seq || 0) - (b.seq || 0));
+    });
+  },
+  updateSortArrows() {
+    document.querySelectorAll('.sort-arrow').forEach(el => { el.textContent = ''; });
+    const col = this.state.sortCol;
+    if (!col) return;
+    const el = document.getElementById(`sort-${col}`);
+    if (el) el.textContent = (this.state.sortDir || 1) === 1 ? '▲' : '▼';
+  },
   sortDispatches(col) {
     if (this.state.sortCol === col) {
       this.state.sortDir = (this.state.sortDir || 1) * -1;
@@ -5991,24 +6067,40 @@ const App = {
   breakOverlapMs(startMs, endMs) {
     const breaks = this.state.breakTimes || [];
     if (!breaks.length || !startMs || !endMs || endMs <= startMs) return 0;
+    const DAY = 24 * 60 * 60 * 1000;
+    // Shift into app-timezone wall-clock time so each break window lines up with the
+    // Manila clock, regardless of the viewer's own timezone (Manila has no DST).
+    const s0 = startMs + APP_UTC_OFFSET_MS;
+    const e0 = endMs + APP_UTC_OFFSET_MS;
+    const windows = [];
+    breaks.forEach(b => {
+      const sp = String(b.start || '').split(':').map(Number);
+      const ep = String(b.end || '').split(':').map(Number);
+      if (sp.length < 2 || ep.length < 2 || sp.some(isNaN) || ep.some(isNaN)) return;
+      const bs = (sp[0] * 60 + sp[1]) * 60000;
+      const be = (ep[0] * 60 + ep[1]) * 60000;
+      if (be <= bs) return; // ignore malformed/overnight entries
+      windows.push([bs, be]);
+    });
     let total = 0;
-    let dayCursor = new Date(startMs);
-    dayCursor.setHours(0, 0, 0, 0);
-    while (dayCursor.getTime() < endMs) {
-      breaks.forEach(b => {
-        const sParts = String(b.start || '').split(':').map(Number);
-        const eParts = String(b.end || '').split(':').map(Number);
-        if (sParts.length < 2 || eParts.length < 2 || sParts.some(isNaN) || eParts.some(isNaN)) return;
-        const bStart = new Date(dayCursor).setHours(sParts[0], sParts[1], 0, 0);
-        const bEnd = new Date(dayCursor).setHours(eParts[0], eParts[1], 0, 0);
-        if (bEnd <= bStart) return; // ignore malformed/overnight entries
-        const overlapStart = Math.max(startMs, bStart);
-        const overlapEnd = Math.min(endMs, bEnd);
-        if (overlapEnd > overlapStart) total += (overlapEnd - overlapStart);
+    for (let day = Math.floor(s0 / DAY) * DAY; day < e0; day += DAY) {
+      windows.forEach(([bs, be]) => {
+        const overlap = Math.min(e0, day + be) - Math.max(s0, day + bs);
+        if (overlap > 0) total += overlap;
       });
-      dayCursor = new Date(dayCursor.getTime() + 24 * 60 * 60 * 1000);
     }
     return total;
+  },
+  // Date/hour helpers pinned to the app timezone (Asia/Manila).
+  appTzDateISO(ms = Date.now()) { return new Date(ms + APP_UTC_OFFSET_MS).toISOString().slice(0, 10); },
+  hourInAppTz(ts) {
+    const ms = typeof ts === 'number' ? ts : new Date(ts).getTime();
+    const DAY = 24 * 60 * 60 * 1000;
+    return Math.floor((((ms + APP_UTC_OFFSET_MS) % DAY) + DAY) % DAY / 3600000);
+  },
+  // YYYY-MM-DD from a Date's LOCAL calendar fields (no UTC conversion — safe for local-midnight dates).
+  fmtLocalYMD(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   },
   // Duration between two timestamps (or a timestamp and "now"), with configured break-time windows
   // subtracted out. Use this instead of raw `new Date(b) - new Date(a)` anywhere a delay/duration/speed
@@ -6090,7 +6182,7 @@ const App = {
     const currentRdd = this.state.rdds.find(r => r.id === this.state.currentRddId);
     const allRdds = currentRdd ? [currentRdd] : [];
     // For each RDD we need dispatches count. Fetch from DB grouped.
-    const { data: allDisp } = await supabaseClient.from('dispatches').select('rdd_id, loaded_checked');
+    const { data: allDisp } = await this.fetchDispatchesPaged(null, 'rdd_id, loaded_checked');
     const dispMap = {};
     (allDisp || []).forEach(d => {
       if (!dispMap[d.rdd_id]) dispMap[d.rdd_id] = { total: 0, loaded: 0 };
@@ -6166,11 +6258,8 @@ const App = {
       durTbody.innerHTML = steps2.map((step, i) => {
         const prev = prevSteps[i];
         const col = MILESTONE_COLORS[step] || '#64748b';
-        const durations = this.state.dispatches.filter(d => d[`${step}_checked`] && d[`${step}_timestamp`] && (prev === null || (d[`${prev}_checked`] && d[`${prev}_timestamp`]))).map(d => {
-          const endT = new Date(d[`${step}_timestamp`]).getTime();
-          const startT = prev ? new Date(d[`${prev}_timestamp`]).getTime() : null;
-          return startT ? endT - startT : null;
-        }).filter(v => v !== null && v >= 300000);
+        const durations = this.state.dispatches.filter(d => d[`${step}_checked`] && d[`${step}_timestamp`] && (prev === null || (d[`${prev}_checked`] && d[`${prev}_timestamp`]))).map(d => (prev ? this.adjustedDurationMs(d[`${prev}_timestamp`], d[`${step}_timestamp`]) : null))
+          .filter(v => v !== null && v >= MIN_VALID_DURATION_MS);
         if (!durations.length) return `<tr><td class="border border-slate-200 dark:border-slate-700 px-2 py-1.5 font-semibold flex items-center gap-1.5"><span class="inline-block w-2 h-2 rounded-full flex-shrink-0" style="background:${col}"></span>${names2[i]}</td><td class="border border-slate-200 dark:border-slate-700 px-2 py-1.5 text-center text-slate-400" colspan="3">—</td></tr>`;
         const avg = durations.reduce((s, v) => s + v, 0) / durations.length;
         const min = Math.min(...durations);
@@ -6215,7 +6304,7 @@ const App = {
           if (this.isVirtualPersonnelName(n)) return;
           if (!checkerMap[n]) checkerMap[n] = { count: 0, durs: [] };
           checkerMap[n].count++;
-          if (dur && dur >= 300000) checkerMap[n].durs.push(dur);
+          if (dur && dur >= MIN_VALID_DURATION_MS) checkerMap[n].durs.push(dur);
         });
       });
       const sorted = Object.entries(checkerMap).sort((a, b) => b[1].count - a[1].count);
@@ -6232,7 +6321,6 @@ const App = {
     const stuckList = document.getElementById('stuck-dispatches-list');
     if (stuckList) {
       const now2 = Date.now();
-      const stuckMs = 30 * 60 * 1000;
       const STEPS_FLOW = ['pick_start','pick','staging','pgi','invoiced','ds_printed','pulling','checking','loaded'];
       const stuck = [];
       this.state.dispatches.filter(d => !d.loaded_checked).forEach(d => {
@@ -6242,7 +6330,7 @@ const App = {
             const ts = d[`${step}_timestamp`];
             if (ts) {
               const elapsed = this.adjustedDurationMs(ts, now2);
-              if (elapsed > stuckMs) stuck.push({ d, step, elapsed });
+              if (elapsed > this.stuckThresholdMs(step)) stuck.push({ d, step, elapsed });
             }
             break;
           }
@@ -6647,7 +6735,7 @@ const App = {
     const container = document.getElementById('eod-report-content');
     if (!rddId) { container.innerHTML = '<div class="p-8 text-center text-slate-400 text-sm">Select an RDD to generate the report.</div>'; return; }
     const rdd = this.state.rdds.find(r => r.id === rddId);
-    const { data: disps } = await supabaseClient.from('dispatches').select('*').eq('rdd_id', rddId);
+    const { data: disps } = await this.fetchDispatchesPaged(rddId);
     const { data: trucks } = await supabaseClient.from('available_trucks').select('*').eq('rdd_id', rddId);
     if (!disps) return;
     const total = disps.length;
@@ -6656,14 +6744,13 @@ const App = {
     const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
     const plan = rdd?.initial_planning_count || 0;
     const now = Date.now();
-    const stuckMs = 30 * 60 * 1000;
     const STEPS = ['pick_start','pick','staging','pgi','invoiced','ds_printed','checking','loaded'];
     const STEP_NAMES = { pick_start:'Start Pick', pick:'End Pick', staging:'Staging', pgi:'PGI', invoiced:'Invoiced', ds_printed:'DS Printed', checking:'Checking', loaded:'Loaded' };
 
     // Pick duration stats (Start Pick → End Pick)
     const pickDurs = disps.filter(d => d.pick_start_checked && d.pick_checked && d.pick_start_timestamp && d.pick_timestamp)
       .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp))
-      .filter(v => v >= 300000);
+      .filter(v => v >= MIN_VALID_DURATION_MS);
     const avgPickDur = pickDurs.length ? pickDurs.reduce((a,b)=>a+b,0)/pickDurs.length : null;
     const minPickDur = pickDurs.length ? Math.min(...pickDurs) : null;
     const maxPickDur = pickDurs.length ? Math.max(...pickDurs) : null;
@@ -7064,11 +7151,11 @@ const App = {
     const rddMap = {};
     this.state.rdds.forEach(r => { rddMap[r.id] = r.rdd_date; });
     if (rddId === 'all') {
-      const { data, error } = await supabaseClient.from('dispatches').select('*');
+      const { data, error } = await this.fetchDispatchesPaged(null);
       if (error) { console.error('renderGapLogTab error:', error); return; }
       disps = data || [];
     } else {
-      const { data, error } = await supabaseClient.from('dispatches').select('*').eq('rdd_id', rddId);
+      const { data, error } = await this.fetchDispatchesPaged(rddId);
       if (error) { console.error('renderGapLogTab error:', error); return; }
       disps = data || [];
     }
@@ -7082,7 +7169,7 @@ const App = {
     // right after this can cover both sets of dispatches in one request.
     let allRddDisps = disps;
     if (rddId !== 'all') {
-      const { data: allData, error: allErr } = await supabaseClient.from('dispatches').select('*');
+      const { data: allData, error: allErr } = await this.fetchDispatchesPaged(null);
       if (allErr) { console.error('renderGapLogTab (all-RDD fetch) error:', allErr); allRddDisps = []; }
       else allRddDisps = allData || [];
     }
@@ -7387,7 +7474,7 @@ const App = {
     });
     const bucketOf = (isoString) => {
       if (!isoString) return null;
-      const h = new Date(isoString).getHours();
+      const h = this.hourInAppTz(isoString);
       return (h - 5 + 24) % 24;
     };
     // Hour buckets + "Selected RDD Total" — scoped to the RDD filter currently on screen.
@@ -7570,7 +7657,7 @@ const App = {
     const labels = this.getChartHourLabels();
     const bucketOf = (isoString) => {
       if (!isoString) return null;
-      const h = new Date(isoString).getHours();
+      const h = this.hourInAppTz(isoString);
       return (h - 5 + 24) % 24;
     };
     const buckets = {};
@@ -7810,8 +7897,8 @@ const App = {
     const rddA = this.state.rdds.find(r => r.id === idA);
     const rddB = this.state.rdds.find(r => r.id === idB);
     const [{ data: da }, { data: db }] = await Promise.all([
-      supabaseClient.from('dispatches').select('*').eq('rdd_id', idA),
-      supabaseClient.from('dispatches').select('*').eq('rdd_id', idB),
+      this.fetchDispatchesPaged(idA),
+      this.fetchDispatchesPaged(idB),
     ]);
     // pick_start excluded from comparison — it is not a computed milestone
     const STEPS = ['pick','staging','pgi','invoiced','ds_printed','checking','loaded'];
@@ -7822,11 +7909,8 @@ const App = {
       return { done, total, pct: total > 0 ? Math.round((done/total)*100) : 0 };
     };
     const avgDur = (disps, step, prev) => {
-      const durs = (disps||[]).filter(d => d[`${step}_checked`] && d[`${step}_timestamp`] && (prev === null || (d[`${prev}_checked`] && d[`${prev}_timestamp`]))).map(d => {
-        const e = new Date(d[`${step}_timestamp`]).getTime();
-        const s = prev ? new Date(d[`${prev}_timestamp`]).getTime() : null;
-        return s ? e - s : null;
-      }).filter(v => v !== null && v >= 300000);
+      const durs = (disps||[]).filter(d => d[`${step}_checked`] && d[`${step}_timestamp`] && (prev === null || (d[`${prev}_checked`] && d[`${prev}_timestamp`]))).map(d => (prev ? this.adjustedDurationMs(d[`${prev}_timestamp`], d[`${step}_timestamp`]) : null))
+        .filter(v => v !== null && v >= MIN_VALID_DURATION_MS);
       if (!durs.length) return null;
       return durs.reduce((a,b) => a+b, 0) / durs.length;
     };
@@ -7911,13 +7995,13 @@ const App = {
             </tr>
             <tr class="hover:bg-slate-50 dark:hover:bg-slate-800">
               <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 font-semibold flex items-center gap-2"><span class="inline-block w-2 h-2 rounded-full" style="background:#16a34a"></span>Fastest Pick</td>
-              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center font-semibold" style="color:#16a34a">${(() => { const durs = (da||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>=300000); return durs.length ? this.fmtDuration(Math.min(...durs)) : '—'; })()}</td>
-              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center font-semibold" style="color:#16a34a">${(() => { const durs = (db||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>=300000); return durs.length ? this.fmtDuration(Math.min(...durs)) : '—'; })()}</td>
+              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center font-semibold" style="color:#16a34a">${(() => { const durs = (da||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>= MIN_VALID_DURATION_MS); return durs.length ? this.fmtDuration(Math.min(...durs)) : '—'; })()}</td>
+              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center font-semibold" style="color:#16a34a">${(() => { const durs = (db||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>= MIN_VALID_DURATION_MS); return durs.length ? this.fmtDuration(Math.min(...durs)) : '—'; })()}</td>
             </tr>
             <tr class="hover:bg-slate-50 dark:hover:bg-slate-800">
               <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 font-semibold flex items-center gap-2"><span class="inline-block w-2 h-2 rounded-full" style="background:#c46262"></span>Slowest Pick</td>
-              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center text-amber-600">${(() => { const durs = (da||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>=300000); return durs.length ? this.fmtDuration(Math.max(...durs)) : '—'; })()}</td>
-              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center text-amber-600">${(() => { const durs = (db||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>=300000); return durs.length ? this.fmtDuration(Math.max(...durs)) : '—'; })()}</td>
+              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center text-amber-600">${(() => { const durs = (da||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>= MIN_VALID_DURATION_MS); return durs.length ? this.fmtDuration(Math.max(...durs)) : '—'; })()}</td>
+              <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center text-amber-600">${(() => { const durs = (db||[]).filter(d=>d.pick_start_checked&&d.pick_checked&&d.pick_start_timestamp&&d.pick_timestamp).map(d=>this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v=>v>= MIN_VALID_DURATION_MS); return durs.length ? this.fmtDuration(Math.max(...durs)) : '—'; })()}</td>
             </tr>
           </tbody>
         </table>
@@ -7946,7 +8030,7 @@ const App = {
     if (!rddId) { container.innerHTML = '<div class="p-8 text-center text-slate-400 dark:text-slate-500 text-sm">Select an RDD above to recreate its final graph.</div>'; return; }
     const rdd = this.state.rdds.find(r => r.id === rddId);
     const [{ data: disps }, { data: trucks }, { data: remarks }] = await Promise.all([
-      supabaseClient.from('dispatches').select('*').eq('rdd_id', rddId),
+      this.fetchDispatchesPaged(rddId),
       supabaseClient.from('available_trucks').select('*').eq('rdd_id', rddId),
       supabaseClient.from('chart_remarks').select('bucket, remark, series_key').eq('rdd_id', rddId),
     ]);
@@ -8002,7 +8086,7 @@ const App = {
     const plan = rdd ? (rdd.initial_planning_count || 0) : 0;
     const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
     const pickDurs = list.filter(d => d.pick_start_checked && d.pick_checked && d.pick_start_timestamp && d.pick_timestamp)
-      .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v => v >= 300000);
+      .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v => v >= MIN_VALID_DURATION_MS);
     const avgPick = pickDurs.length ? pickDurs.reduce((a, b) => a + b, 0) / pickDurs.length : null;
     const trucksUsed = truckList.filter(t => t.status === 'Dispatched').length;
     const cards = [
@@ -8058,7 +8142,7 @@ const App = {
     const labels = this.getChartHourLabels();
     const bucketOf = (isoString) => {
       if (!isoString) return null;
-      const h = new Date(isoString).getHours();
+      const h = this.hourInAppTz(isoString);
       return (h - 5 + 24) % 24;
     };
     const raw = { pick: Array(24).fill(0), staging: Array(24).fill(0), pgi: Array(24).fill(0), invoiced: Array(24).fill(0), ds_printed: Array(24).fill(0), pulling: Array(24).fill(0), checking: Array(24).fill(0), loaded: Array(24).fill(0) };
@@ -8232,7 +8316,7 @@ const App = {
   // ═══════════════════════════════════════════════════════
   async renderAssignmentHistory() {
     const filter = document.getElementById('history-pool-filter')?.value || 'all';
-    const { data: allDisps } = await supabaseClient.from('dispatches').select('rdd_id, pick_checked, pick_assigned_names, pick_start_checked, pick_start_timestamp, pick_timestamp, checking_checked, checking_assigned_names, dispatch_number, truck_type');
+    const { data: allDisps } = await this.fetchDispatchesPaged(null, 'rdd_id, pick_checked, pick_assigned_names, pick_start_checked, pick_start_timestamp, pick_timestamp, checking_checked, checking_assigned_names, dispatch_number, truck_type');
     const { data: allRdds } = await supabaseClient.from('rdd_masters').select('id, rdd_date').order('rdd_date', { ascending: false });
     const tbody = document.getElementById('assignment-history-tbody');
     const emptyEl = document.getElementById('assignment-history-empty');
@@ -8250,7 +8334,7 @@ const App = {
           if (!personMap[n]) personMap[n] = { pool: 'picker', rdds: {}, pickDurs: [] };
           if (!personMap[n].rdds[d.rdd_id]) personMap[n].rdds[d.rdd_id] = [];
           personMap[n].rdds[d.rdd_id].push(`${d.truck_type} ${d.dispatch_number}`);
-          if (dur && dur >= 300000) personMap[n].pickDurs.push(dur);
+          if (dur && dur >= MIN_VALID_DURATION_MS) personMap[n].pickDurs.push(dur);
         });
       }
       if (d.checking_checked && d.checking_assigned_names) {
@@ -8369,7 +8453,7 @@ const App = {
     { id: 'fk_startup_noise', text: 'No unusual noise, vibration, or warning indicators during start-up' },
     { id: 'fk_functions', text: 'Forward, reverse, lifting, lowering, tilt, and side-shift functions operate normally' },
   ],
-  gwpTodayISO() { return new Date().toISOString().slice(0, 10); },
+  gwpTodayISO() { return this.appTzDateISO(); },
   gwpDailyKey(zone, date) { return `gwp_entry::daily::${zone}::${date}`; },
   gwpForkliftKey(unit, date) { return `gwp_entry::forklift::${encodeURIComponent(unit)}::${date}`; },
   gwpCanManageCriteria() { return this.hasPerm('admin_override'); },
@@ -8382,7 +8466,7 @@ const App = {
     const rf = document.getElementById('gwp-report-from');
     const rt = document.getElementById('gwp-report-to');
     if (rt && !rt.value) rt.value = this.gwpTodayISO();
-    if (rf && !rf.value) { const d = new Date(); d.setDate(d.getDate() - 6); rf.value = d.toISOString().slice(0, 10); }
+    if (rf && !rf.value) { rf.value = this.appTzDateISO(Date.now() - 6 * 24 * 60 * 60 * 1000); }
     if (!this.state.gwpDailyZone) this.state.gwpDailyZone = this.GWP_ZONES[0];
     this.renderGwpDailyZoneTabs();
     if (!this.state.gwpCriteria) await this.loadGwpCriteria();
@@ -8804,7 +8888,7 @@ const App = {
     let cursor = new Date(gridStart);
     let week = [];
     while (cursor <= endD || week.length) {
-      const iso = cursor.toISOString().slice(0, 10);
+      const iso = this.fmtLocalYMD(cursor);
       const inRange = cursor >= startD && cursor <= endD;
       week.push({ iso, inRange, score: inRange ? dayScore(iso) : null });
       if (week.length === 7) { weeks.push(week); week = []; }
