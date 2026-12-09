@@ -558,7 +558,11 @@
         <span class="text-amber-600 dark:text-amber-400 text-lg leading-none mt-0.5">⚠</span>
         <div id="dispatch-alert-content" class="text-sm text-amber-800 dark:text-amber-200 flex-1"></div>
       </div>
-      <div class="flex gap-3 flex-wrap">
+      <div data-capture-hide="true" class="flex items-center justify-between gap-3 px-3 py-1.5 bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800">
+        <span class="text-xs font-extrabold tracking-wide text-slate-600 dark:text-slate-300">MILESTONE PROGRESS &amp; BAY STATUS</span>
+        <button id="dash-summary-toggle" type="button" onclick="App.togglePanel('dash-summary-tables','dash-summary-toggle')" class="text-xs font-semibold px-2.5 py-1 rounded-lg border dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300">Expand</button>
+      </div>
+      <div id="dash-summary-tables" class="hidden flex gap-3 flex-wrap">
         <div class="bg-white dark:bg-slate-900 rounded-xl shadow overflow-hidden shrink-0 border dark:border-slate-800">
           <table class="text-xs border-collapse" id="dash-milestone-table">
             <thead>
