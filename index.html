@@ -3815,6 +3815,7 @@ const App = {
     // Charts: a small floating "Picture" button pinned to the top-right corner of each canvas.
     document.querySelectorAll('canvas').forEach(canvas => {
       if (canvas.dataset.copyAttached) return;
+      if (canvas.id === 'activityChart') return; // live dashboard chart: no picture button (it covered the live tile)
       if (!canvas.closest('body')) return;
       canvas.dataset.copyAttached = '1';
       const holder = canvas.parentElement;
@@ -5289,7 +5290,7 @@ const App = {
       }
     }).join('<span style="color:#334155;margin:0 2px">·</span>');
   },
-  updateLiveSummaryBox(series, labels, nowBucket) {
+  updateLiveSummaryBox(series, labels, nowBucket, targetCount) {
     const box = document.getElementById('live-summary-box');
     if (!box) return;
     if (nowBucket === null || nowBucket < 0) { box.classList.add('hidden'); return; }
@@ -5302,8 +5303,8 @@ const App = {
       const val = s.data[nowBucket] ?? 0;
       const prevKey = PREV_STAGE[s.key];
       let pendHtml = `<span class="w-12 text-right text-slate-500">–</span>`;
-      if (prevKey) {
-        const pend = Math.max(0, valOf(prevKey) - val);
+      if (prevKey || (s.key === 'pick' && Number.isFinite(targetCount))) {
+        const pend = Math.max(0, (prevKey ? valOf(prevKey) : targetCount) - val);
         pendHtml = `<span class="w-12 text-right font-extrabold ${pend > 0 ? 'text-amber-400' : 'text-slate-500'}">${pend}</span>`;
       }
       return `<div class="flex items-center gap-2 py-0.5">
@@ -5413,7 +5414,7 @@ const App = {
       { key: 'pick',     label: 'Picked',          color: '#16a34a', data: toCumulative(raw.pick) },
       { key: 'trucks',   label: 'Avail. Trucks',  color: '#eab308', data: cutFuture(availableTrend) },
     ];
-    this.updateLiveSummaryBox(series, labels, nowBucket);
+    this.updateLiveSummaryBox(series, labels, nowBucket, dispatchCount);
     this.state.chartSeriesMeta = series.map(s => ({ key: s.key, label: s.label, color: s.color }));
 
     // Target line = whichever is higher: initial plan or actual dispatches entered
