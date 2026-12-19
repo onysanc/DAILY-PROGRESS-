@@ -6788,17 +6788,6 @@ const App = {
     const { data: disps } = await this.fetchDispatchesPaged(rddId);
     if (!disps) { container.innerHTML = '<div class="p-8 text-center text-red-500 text-sm">Could not load dispatches.</div>'; return; }
     const { data: trucks } = await supabaseClient.from('available_trucks').select('*').eq('rdd_id', rddId);
-    const { data: acks } = rdd?.rdd_date
-      ? await supabaseClient.from('alert_acknowledgments').select('*').eq('rdd_label', rdd.rdd_date).order('created_at', { ascending: true })
-      : { data: [] };
-    const { data: chartRem } = await supabaseClient.from('chart_remarks').select('bucket, remark').eq('rdd_id', rddId).order('bucket', { ascending: true });
-    // Dispatch remarks (chunked so the IN() list stays small)
-    const dispRemarks = [];
-    const ids = disps.map(d => d.id);
-    for (let i = 0; i < ids.length; i += 150) {
-      const { data } = await supabaseClient.from('dispatch_remarks').select('*').in('dispatch_id', ids.slice(i, i + 150)).order('created_at', { ascending: true });
-      if (data) dispRemarks.push(...data);
-    }
     // Previous RDD (by date) for the comparison block
     const prevRdd = [...this.state.rdds].filter(r => r.rdd_date && rdd?.rdd_date && r.rdd_date < rdd.rdd_date)
       .sort((a, b) => b.rdd_date.localeCompare(a.rdd_date))[0] || null;
@@ -6976,19 +6965,6 @@ const App = {
       ['Delay incidents', cur.incidents, prev.incidents, delta(cur.incidents, prev.incidents, true, v => v)],
     ].map(r => `<tr><td>${r[0]}</td><td class="c"><b>${r[1]}</b></td><td class="c">${r[2]}</td><td class="c">${r[3]}</td></tr>`).join('') : '';
 
-    // ── Exceptions / notes ──
-    const holdRows = onHoldList.map(d => { const s = this.state.stoppedDispatches[d.id] || {};
-      return `<tr><td>${dispLabel(d)}</td><td>${esc(s.remark || '—')}</td><td>${esc(s.username || '—')}</td></tr>`; }).join('');
-    const ackRows = (acks || []).map(a => `<tr><td class="nw">${fmtClock(a.created_at)}</td><td>${esc(a.alert_message || a.alert_key || '')}</td><td>${esc(a.response || '')}</td><td>${esc(a.username || '—')}</td></tr>`).join('');
-    const remarkRows = dispRemarks.filter(r => !String(r.remark_text || '').startsWith('[Delay/Gap Exclusion]'))
-      .map(r => `<tr><td>${dispLabel(dispById[r.dispatch_id])}</td><td>${esc(r.remark_text || '')}</td><td>${esc(r.created_by || '—')}</td><td class="nw">${fmtClock(r.created_at)}</td></tr>`).join('');
-    const chartRemRows = (chartRem || []).map(r => `<tr><td class="nw">${esc(hourLabels[r.bucket] ?? r.bucket)}</td><td>${esc(r.remark || '')}</td></tr>`).join('');
-
-    // ── Priority flags ──
-    const urgent = disps.filter(d => d.priority === 'urgent');
-    const high = disps.filter(d => d.priority === 'high');
-    const chips = (arr, cls) => arr.map(d => `<span class="chip ${cls}">${esc(d.truck_type)} ${esc(d.dispatch_number)}${d.loaded_checked ? ' ✓' : ''}</span>`).join('');
-
     // ── Headline ──
     const hl = [`RDD ${esc(mmdd)}: ${loaded} of ${total} dispatches loaded (${pct}%)`];
     if (plan) hl.push(total === plan ? 'on plan' : `${total > plan ? '+' : ''}${total - plan} vs plan of ${plan}`);
@@ -7056,13 +7032,6 @@ const App = {
 
       ${sec('Overall loading progress', `<div><div class="bar" style="width:85%;height:16px"><div style="width:${pct}%;height:16px;background:#2563eb"></div></div> <b style="margin-left:8px;font-size:16px">${loaded} / ${total} (${pct}%)</b></div>`)}
 
-      ${sec('Carry-over — not loaded (pending time excludes breaks)', tbl(
-        ['Type', 'Dispatch', 'Last milestone', 'Status', 'Pending', 'Bay'],
-        carry.map(({ d, info }) => `<tr><td>${esc(d.truck_type)}${d.priority === 'urgent' ? ' 🔴' : d.priority === 'high' ? ' 🟠' : ''}</td><td>${esc(d.dispatch_number)}</td>
-          <td>${info.step ? esc(stepName(info.step)) : '<span class="muted">Not started</span>'}</td><td>${esc(info.label || '')}</td>
-          <td class="c">${info.elapsed ? this.fmtDuration(info.elapsed) : '—'}</td><td class="c">${esc(d.bay_location || '—')}</td></tr>`).join(''),
-        'Nothing pending — all dispatches loaded or on hold.'))}
-
       <div class="grid g2">
         ${sec('Milestone completion', `<table class="eod-t"><thead><tr><th>Step</th><th class="c">Done</th><th class="c">Open</th><th>%</th></tr></thead><tbody>${stepRows}</tbody></table>`)}
         ${sec('Cycle timing', `
@@ -7079,16 +7048,7 @@ const App = {
 
       ${sec(`Delay / gap incidents — ${incidents} of ${evaluated} step gaps (${incRate}%)`,
         (incRows ? tbl(['Step gap', 'Incidents', 'Worst gap', 'Worst dispatch'], incRows) : '<div class="muted c" style="padding:8px">No delay incidents recorded.</div>')
-        + (recs.length ? `<div style="margin-top:10px"><div class="eod-h">Recommendations (${recThreshold}+ incidents on a step)</div>${recs.map(g => `<div class="rec"><b>${esc(this.GAP_STEP_NAMES[g.a])} → ${esc(this.GAP_STEP_NAMES[g.b])}</b> · ${g.incidents} incidents — ${esc(this.RECOMMENDED_ACTIONS[`${g.a}__${g.b}`] || '')}</div>`).join('')}</div>` : '')
         + (exclRows ? `<div style="margin-top:10px"><div class="eod-h">Excluded from computation</div>${tbl(['Dispatch', 'Reason', 'By'], exclRows)}</div>` : ''))}
-
-      ${prev ? sec(`Comparison vs previous RDD (${esc(prevRdd.rdd_date.slice(5))})`, tbl(['Metric', 'This RDD', 'Previous', 'Change'], cmpRows)) : ''}
-
-      ${sec('Exceptions & notes',
-        `<div class="eod-h">On hold (${onHold})</div>${tbl(['Dispatch', 'Reason', 'By'], holdRows, 'No dispatches on hold.')}
-         <div class="eod-h" style="margin-top:10px">Alert responses (${(acks || []).length})</div>${tbl(['Time', 'Alert', 'Response', 'By'], ackRows, 'No alert responses logged.')}
-         <div class="eod-h" style="margin-top:10px">Dispatch remarks</div>${tbl(['Dispatch', 'Remark', 'By', 'Time'], remarkRows, 'No dispatch remarks.')}
-         <div class="eod-h" style="margin-top:10px">Chart remarks</div>${tbl(['Hour', 'Remark'], chartRemRows, 'No chart remarks.')}`)}
 
       ${sec('Hourly throughput (5:00 → 4:59)', tbl(['Hour', 'Picked', 'PGI', 'Checked', 'Loaded'], hourRows, 'No timestamps yet.'))}
 
@@ -7103,9 +7063,6 @@ const App = {
         ${sec('Truck supply vs demand', `<table class="eod-t"><thead><tr><th>Type</th><th class="c">Demand</th><th class="c">Trucks</th><th class="c">Repeat trips</th><th class="c">Dispatched</th><th class="c">Cancelled</th><th class="c">Balance</th></tr></thead><tbody>${truckRows}</tbody></table>`)}
         ${sec('Bay usage', `<table class="eod-t"><thead><tr><th>Bay</th><th class="c">Dispatches</th><th class="c">Loaded</th></tr></thead><tbody>${bayRows}</tbody></table>`)}
       </div>
-
-      ${sec('Priority flags', (!urgent.length && !high.length) ? '<div class="muted c" style="padding:8px">No priority flags set</div>'
-        : `${urgent.length ? `<div><b style="color:#b91c1c">URGENT (${urgent.length})</b><div style="margin-top:4px">${chips(urgent, 'u')}</div></div>` : ''}${high.length ? `<div><b style="color:#c2410c">HIGH (${high.length})</b><div style="margin-top:4px">${chips(high, 'h')}</div></div>` : ''}`)}
 
       <div class="eod-card">
         <div class="eod-h">Sign-off</div>
