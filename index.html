@@ -6775,192 +6775,360 @@ const App = {
     const container = document.getElementById('eod-report-content');
     if (!rddId) { container.innerHTML = '<div class="p-8 text-center text-slate-400 text-sm">Select an RDD to generate the report.</div>'; return; }
     const rdd = this.state.rdds.find(r => r.id === rddId);
+    container.innerHTML = '<div class="p-8 text-center text-slate-400 text-sm">Building report…</div>';
+    const esc = (s) => this.escapeHtml(String(s ?? ''));
+
+    // ── Supporting settings (idempotent loaders) ──
+    if (!this.state.gapThresholds) await this.loadGapThresholds();
+    await Promise.all([this.loadExcludedDispatches(), this.loadStoppedDispatches()]);
+    const t = this.state.gapThresholds || this.DEFAULT_GAP_THRESHOLDS;
+    const recThreshold = this.state.recommendationThreshold ?? this.DEFAULT_RECOMMENDATION_THRESHOLD;
+
+    // ── Core data ──
     const { data: disps } = await this.fetchDispatchesPaged(rddId);
+    if (!disps) { container.innerHTML = '<div class="p-8 text-center text-red-500 text-sm">Could not load dispatches.</div>'; return; }
     const { data: trucks } = await supabaseClient.from('available_trucks').select('*').eq('rdd_id', rddId);
-    if (!disps) return;
+    const { data: acks } = rdd?.rdd_date
+      ? await supabaseClient.from('alert_acknowledgments').select('*').eq('rdd_label', rdd.rdd_date).order('created_at', { ascending: true })
+      : { data: [] };
+    const { data: chartRem } = await supabaseClient.from('chart_remarks').select('bucket, remark').eq('rdd_id', rddId).order('bucket', { ascending: true });
+    // Dispatch remarks (chunked so the IN() list stays small)
+    const dispRemarks = [];
+    const ids = disps.map(d => d.id);
+    for (let i = 0; i < ids.length; i += 150) {
+      const { data } = await supabaseClient.from('dispatch_remarks').select('*').in('dispatch_id', ids.slice(i, i + 150)).order('created_at', { ascending: true });
+      if (data) dispRemarks.push(...data);
+    }
+    // Previous RDD (by date) for the comparison block
+    const prevRdd = [...this.state.rdds].filter(r => r.rdd_date && rdd?.rdd_date && r.rdd_date < rdd.rdd_date)
+      .sort((a, b) => b.rdd_date.localeCompare(a.rdd_date))[0] || null;
+    let prevDisps = null;
+    if (prevRdd) { const r = await this.fetchDispatchesPaged(prevRdd.id); prevDisps = r.data || null; }
+    // Staged timestamps from WOPS (needed for the Staged→PGI gap) — current + previous RDD
+    const wopsNums = [...new Set([...disps, ...(prevDisps || [])].map(d => String(d.dispatch_number).trim()).filter(Boolean))];
+    const wm = await this.buildWopsStatusMap(wopsNums);
+
+    // ── Basics ──
     const total = disps.length;
     const loaded = disps.filter(d => d.loaded_checked).length;
-    const pending = total - loaded;
+    const unloaded = disps.filter(d => !d.loaded_checked);
+    const onHoldList = unloaded.filter(d => this.isDispatchStopped(d.id));
+    const onHold = onHoldList.length;
+    const pending = unloaded.length - onHold;
     const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
     const plan = rdd?.initial_planning_count || 0;
-    const now = Date.now();
-    const STEPS = ['pick_start','pick','staging','pgi','invoiced','ds_printed','checking','loaded'];
-    const STEP_NAMES = { pick_start:'Start Pick', pick:'End Pick', staging:'Staging', pgi:'PGI', invoiced:'Invoiced', ds_printed:'DS Printed', checking:'Checking', loaded:'Loaded' };
+    const mmdd = rdd?.rdd_date ? rdd.rdd_date.slice(5) : (rdd?.rdd_date || '');
+    const STEPS = MILESTONE_FLOW.filter(s => s !== 'pick_start');
+    const stepName = (s) => (typeof MILESTONE_LABELS !== 'undefined' && MILESTONE_LABELS[s]) || this.GAP_STEP_NAMES[s] || s;
+    const hourLabels = this.getChartHourLabels();
+    const fmtClock = (ts) => ts ? new Date(ts).toLocaleTimeString('en-PH', { timeZone: 'Asia/Manila', hour: '2-digit', minute: '2-digit' }) : '—';
+    const bucketOf = (ts) => ts ? (this.hourInAppTz(ts) - 5 + 24) % 24 : null;
+    const avg = (a) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+    const SIXTEEN_H = 16 * 3600000;
 
-    // Pick duration stats (Start Pick → End Pick)
-    const pickDurs = disps.filter(d => d.pick_start_checked && d.pick_checked && d.pick_start_timestamp && d.pick_timestamp)
-      .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp))
-      .filter(v => v >= MIN_VALID_DURATION_MS);
-    const avgPickDur = pickDurs.length ? pickDurs.reduce((a,b)=>a+b,0)/pickDurs.length : null;
-    const minPickDur = pickDurs.length ? Math.min(...pickDurs) : null;
-    const maxPickDur = pickDurs.length ? Math.max(...pickDurs) : null;
+    // ── Metric bundle (used for this RDD and the previous one) ──
+    const metrics = (list) => {
+      const n = list.length;
+      const ld = list.filter(d => d.loaded_checked).length;
+      const pick = list.filter(d => d.pick_start_timestamp && d.pick_timestamp)
+        .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v => v >= MIN_VALID_DURATION_MS);
+      const cyc = list.filter(d => d.pick_start_timestamp && d.loaded_timestamp)
+        .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.loaded_timestamp)).filter(v => Number.isFinite(v) && v >= MIN_VALID_DURATION_MS && v < SIXTEEN_H);
+      const built = this.buildIncidentPairRows(list, t, wm);
+      const live = built.rows.filter(r => !r.isExcluded);
+      return {
+        n, loadedPct: n ? Math.round(ld / n * 100) : null, avgPick: avg(pick), avgCycle: avg(cyc),
+        incidents: live.filter(r => r.isIncident).length, evaluated: live.length, rows: built.rows,
+      };
+    };
+    const cur = metrics(disps);
+    const prev = prevDisps && prevDisps.length ? metrics(prevDisps) : null;
 
-    // Step completion table (pick_start excluded — it is not a computed milestone)
-    const stepRows = STEPS.filter(step => step !== 'pick_start').map(step => {
-      const done = disps.filter(d => d[`${step}_checked`]).length;
-      const pctS = total > 0 ? Math.round((done / total) * 100) : 0;
-      const col = MILESTONE_COLORS[step] || '#64748b';
-      return `<tr class="hover:bg-slate-50 dark:hover:bg-slate-800">
-        <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 font-semibold flex items-center gap-2">
-          <span class="inline-block w-2.5 h-2.5 rounded-full flex-shrink-0" style="background:${col}"></span>${STEP_NAMES[step]}
-        </td>
-        <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center font-bold" style="color:${col}">${done}</td>
-        <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center text-amber-600">${total - done}</td>
-        <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center">
-          <div class="flex items-center gap-1"><div class="flex-1 bg-slate-200 dark:bg-slate-700 rounded-full h-1.5"><div class="rounded-full h-1.5" style="width:${pctS}%;background:${col}"></div></div><span class="text-[10px] w-7 text-right" style="color:${col}">${pctS}%</span></div>
-        </td>
-      </tr>`;
-    }).join('');
-
-    // Picker summary
-    const pickerMap = {};
-    disps.filter(d => d.pick_checked && d.pick_assigned_names && d.pick_assigned_names.length).forEach(d => {
-      d.pick_assigned_names.forEach(n => { if (this.isVirtualPersonnelName(n)) return; pickerMap[n] = (pickerMap[n] || 0) + 1; });
+    // ── Per-step gap stats (cycle timing) ──
+    const gapStats = {};
+    this.GAP_STEP_PAIRS.forEach(([a, b]) => { gapStats[`${a}__${b}`] = { a, b, vals: [], incidents: 0, worstMs: 0, worstDisp: null, evaluated: 0 }; });
+    cur.rows.forEach(r => {
+      if (r.isExcluded) return;
+      const g = gapStats[r.pairKey]; if (!g) return;
+      g.evaluated++;
+      if (Number.isFinite(r.gapMs) && r.gapMs <= SIXTEEN_H) g.vals.push(r.gapMs);
+      if (r.isIncident) {
+        g.incidents++;
+        if (Number.isFinite(r.gapMs) && r.gapMs > g.worstMs) { g.worstMs = r.gapMs; g.worstDisp = r.dispatchId; }
+      }
     });
-    const pickerRows = Object.entries(pickerMap).sort((a,b) => b[1]-a[1]).map(([name, cnt]) =>
-      `<tr><td class="border border-slate-200 dark:border-slate-700 px-3 py-2">${name}</td><td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center font-bold">${cnt}</td></tr>`
-    ).join('') || '<tr><td colspan="2" class="px-3 py-2 text-slate-400 italic text-center">No data</td></tr>';
+    const dispById = {}; disps.forEach(d => { dispById[d.id] = d; });
+    const dispLabel = (d) => d ? `${esc(d.truck_type)} ${esc(d.dispatch_number)}` : '—';
+    const cycleVals = disps.filter(d => d.pick_start_timestamp && d.loaded_timestamp)
+      .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.loaded_timestamp)).filter(v => Number.isFinite(v) && v >= MIN_VALID_DURATION_MS && v < SIXTEEN_H);
+    const pickDurs = disps.filter(d => d.pick_start_timestamp && d.pick_timestamp)
+      .map(d => this.adjustedDurationMs(d.pick_start_timestamp, d.pick_timestamp)).filter(v => v >= MIN_VALID_DURATION_MS);
+    const tsOf = (field) => disps.map(d => d[field]).filter(Boolean).map(x => new Date(x).getTime()).filter(x => !isNaN(x));
+    const firstPick = tsOf('pick_start_timestamp').length ? Math.min(...tsOf('pick_start_timestamp')) : null;
+    const lastLoad = tsOf('loaded_timestamp').length ? Math.max(...tsOf('loaded_timestamp')) : null;
 
-    // Checker summary
-    const checkerMap = {};
-    disps.filter(d => d.checking_checked && d.checking_assigned_names).forEach(d => {
-      const names = Array.isArray(d.checking_assigned_names) ? d.checking_assigned_names : [d.checking_assigned_names];
-      names.forEach(n => { if (this.isVirtualPersonnelName(n)) return; checkerMap[n] = (checkerMap[n] || 0) + 1; });
-    });
-    const checkerRows = Object.entries(checkerMap).sort((a,b) => b[1]-a[1]).map(([name, cnt]) =>
-      `<tr><td class="border border-slate-200 dark:border-slate-700 px-3 py-2">${name}</td><td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center font-bold">${cnt}</td></tr>`
-    ).join('') || '<tr><td colspan="2" class="px-3 py-2 text-slate-400 italic text-center">No data</td></tr>';
+    // ── Hourly throughput ──
+    const hourly = Array.from({ length: 24 }, () => ({ pick: 0, pgi: 0, checking: 0, loaded: 0 }));
+    disps.forEach(d => ['pick', 'pgi', 'checking', 'loaded'].forEach(s => { const b = bucketOf(d[`${s}_timestamp`]); if (b !== null) hourly[b][s]++; }));
+    const peakIdx = hourly.reduce((best, h, i) => h.loaded > hourly[best].loaded ? i : best, 0);
+    const peakLoaded = hourly[peakIdx].loaded;
+    const maxLoadedHr = Math.max(1, ...hourly.map(h => h.loaded));
 
-    // Truck summary
-    const truckTypes = ['AUV','4W','6W','10W','20F','40F'];
+    // ── Carry-over / pending list (break-adjusted pending time) ──
+    const prevWops = this.state.wopsStatusMap;
+    this.state.wopsStatusMap = wm;
+    let carry;
+    try {
+      carry = unloaded.filter(d => !this.isDispatchStopped(d.id)).map(d => ({ d, info: this.dispatchPendingInfo(d) }));
+    } finally { this.state.wopsStatusMap = prevWops; }
+    carry.sort((a, b) => (b.info.elapsed || 0) - (a.info.elapsed || 0));
+
+    // ── Personnel tables ──
+    const personnel = (field, tsStart, tsEnd) => {
+      const map = {};
+      disps.forEach(d => {
+        let names = d[field]; if (!names) return;
+        names = Array.isArray(names) ? names : [names];
+        const dur = (tsStart && d[tsStart] && d[tsEnd]) ? this.adjustedDurationMs(d[tsStart], d[tsEnd]) : null;
+        names.forEach(n => {
+          if (!n || this.isVirtualPersonnelName(n)) return;
+          const m = map[n] || (map[n] = { cnt: 0, durs: [] });
+          m.cnt++; if (dur !== null && dur >= MIN_VALID_DURATION_MS) m.durs.push(dur);
+        });
+      });
+      const sum = Object.values(map).reduce((s, m) => s + m.cnt, 0) || 1;
+      const rows = Object.entries(map).sort((a, b) => b[1].cnt - a[1].cnt).map(([n, m]) =>
+        `<tr><td>${esc(n)}</td><td class="c"><b>${m.cnt}</b></td><td class="c">${m.durs.length ? this.fmtDuration(avg(m.durs)) : '—'}</td><td class="c">${Math.round(m.cnt / sum * 100)}%</td></tr>`).join('');
+      return rows || '<tr><td colspan="4" class="muted c">No data</td></tr>';
+    };
+    const personTable = (title, field, tsStart, tsEnd, showAvg) => `<div class="eod-card">
+      <div class="eod-h">${title}</div>
+      <table class="eod-t"><thead><tr><th>Name</th><th class="c">Dispatches</th><th class="c">${showAvg ? 'Avg Time' : 'Avg Time'}</th><th class="c">Share</th></tr></thead>
+      <tbody>${personnel(field, tsStart, tsEnd)}</tbody></table></div>`;
+
+    // ── Bay usage ──
+    const bayMap = {};
+    disps.forEach(d => (d.bay_location || '').split(',').map(b => b.trim()).filter(Boolean).forEach(b => {
+      const m = bayMap[b] || (bayMap[b] = { n: 0, ld: 0 }); m.n++; if (d.loaded_checked) m.ld++;
+    }));
+    const bayRows = Object.entries(bayMap).sort((a, b) => b[1].n - a[1].n)
+      .map(([b, m]) => `<tr><td>${esc(b)}</td><td class="c">${m.n}</td><td class="c">${m.ld}</td></tr>`).join('')
+      || '<tr><td colspan="3" class="muted c">No bay data</td></tr>';
+
+    // ── Truck supply vs demand (repeat trips = same plate listed more than once) ──
+    const truckTypes = ['AUV', '4W', '6W', '10W', '20F', '40F'];
     const truckRows = truckTypes.map(type => {
-      const all = (trucks||[]).filter(t => t.truck_type === type);
-      const dispatched = all.filter(t => t.status === 'Dispatched').length;
-      const cancelled = all.filter(t => t.status === 'Cancelled').length;
-      if (!all.length) return '';
-      return `<tr><td class="border border-slate-200 dark:border-slate-700 px-3 py-2 font-semibold">${type}</td>
-        <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center">${all.length}</td>
-        <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center text-blue-600 font-bold">${dispatched}</td>
-        <td class="border border-slate-200 dark:border-slate-700 px-3 py-2 text-center text-red-500">${cancelled}</td></tr>`;
+      const all = (trucks || []).filter(x => x.truck_type === type);
+      const demand = disps.filter(d => d.truck_type === type);
+      if (!all.length && !demand.length) return '';
+      const active = all.filter(x => x.status !== 'Cancelled');
+      const plateCount = {}; active.forEach(x => { const p = String(x.plate_number || '').trim().toUpperCase(); if (p) plateCount[p] = (plateCount[p] || 0) + 1; });
+      const repeats = Object.values(plateCount).reduce((s, c) => s + Math.max(0, c - 1), 0);
+      const disp = all.filter(x => x.status === 'Dispatched').length;
+      const canc = all.filter(x => x.status === 'Cancelled').length;
+      const balance = active.length - demand.length;
+      return `<tr><td><b>${type}</b></td><td class="c">${demand.length}</td><td class="c">${active.length}</td><td class="c">${repeats}</td><td class="c">${disp}</td><td class="c">${canc}</td>
+        <td class="c" style="color:${balance < 0 ? '#dc2626' : '#16a34a'};font-weight:700">${balance > 0 ? '+' : ''}${balance}</td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted c">No trucks / demand</td></tr>';
+
+    // ── Milestone completion (now includes Pulling) ──
+    const stepRows = STEPS.map(step => {
+      const done = disps.filter(d => d[`${step}_checked`]).length;
+      const p = total > 0 ? Math.round(done / total * 100) : 0;
+      const col = MILESTONE_COLORS[step] || '#64748b';
+      return `<tr><td><span class="dot" style="background:${col}"></span>${esc(stepName(step))}</td><td class="c"><b style="color:${col}">${done}</b></td><td class="c" style="color:#d97706">${total - done}</td>
+        <td><div class="bar"><div style="width:${p}%;background:${col}"></div></div><span class="pc" style="color:${col}">${p}%</span></td></tr>`;
     }).join('');
 
-    // Priority flagged
+    // ── Step timing table ──
+    const timingRows = this.GAP_STEP_PAIRS.map(([a, b]) => {
+      const g = gapStats[`${a}__${b}`];
+      const label = `${esc(a === 'staging' ? 'Staged' : this.GAP_STEP_NAMES[a])} → ${esc(this.GAP_STEP_NAMES[b])}`;
+      if (!g.vals.length) return `<tr><td>${label}</td><td class="c muted" colspan="4">—</td><td class="c">${t[`${a}__${b}`] ?? ''}m</td></tr>`;
+      return `<tr><td>${label}</td><td class="c"><b>${this.fmtDuration(avg(g.vals))}</b></td><td class="c" style="color:#16a34a">${this.fmtDuration(Math.min(...g.vals))}</td>
+        <td class="c" style="color:#d97706">${this.fmtDuration(Math.max(...g.vals))}</td><td class="c">${g.vals.length}</td><td class="c">${t[`${a}__${b}`] ?? ''}m</td></tr>`;
+    }).join('');
+
+    // ── Delay / gap incident summary ──
+    const evaluated = cur.evaluated, incidents = cur.incidents;
+    const incRate = evaluated ? Math.round(incidents / evaluated * 100) : 0;
+    const gapList = Object.values(gapStats).filter(g => g.incidents > 0).sort((x, y) => y.incidents - x.incidents);
+    const incRows = gapList.map(g => `<tr><td>${esc(this.GAP_STEP_NAMES[g.a])} → ${esc(this.GAP_STEP_NAMES[g.b])}</td><td class="c"><b>${g.incidents}</b> / ${g.evaluated}</td>
+      <td class="c">${this.fmtDuration(g.worstMs)}</td><td class="c">${dispLabel(dispById[g.worstDisp])}</td></tr>`).join('');
+    const recs = Object.values(gapStats).filter(g => g.incidents >= recThreshold).sort((x, y) => y.incidents - x.incidents);
+    const excludedHere = disps.filter(d => this.state.excludedDispatches?.[d.id]);
+    const exclRows = excludedHere.map(d => { const e = this.state.excludedDispatches[d.id];
+      return `<tr><td>${dispLabel(d)}</td><td>${esc(e.remark || '')}</td><td>${esc(e.username || '—')}</td></tr>`; }).join('');
+
+    // ── Comparison vs previous RDD ──
+    const delta = (c, p, lowerIsBetter, fmt, unit) => {
+      if (c === null || c === undefined || p === null || p === undefined) return '<span class="muted">—</span>';
+      const diff = c - p;
+      if (Math.abs(diff) < 1e-9) return '<span class="muted">= 0</span>';
+      const good = lowerIsBetter ? diff < 0 : diff > 0;
+      return `<span style="color:${good ? '#16a34a' : '#dc2626'};font-weight:700">${diff > 0 ? '▲' : '▼'} ${fmt(Math.abs(diff))}${unit || ''}</span>`;
+    };
+    const dur = (v) => v === null || v === undefined ? '—' : this.fmtDuration(v);
+    const cmpRows = prev ? [
+      ['Loaded %', cur.loadedPct + '%', prev.loadedPct + '%', delta(cur.loadedPct, prev.loadedPct, false, v => Math.round(v), ' pts')],
+      ['Avg pick time', dur(cur.avgPick), dur(prev.avgPick), delta(cur.avgPick, prev.avgPick, true, v => this.fmtDuration(v) )],
+      ['Avg cycle time', dur(cur.avgCycle), dur(prev.avgCycle), delta(cur.avgCycle, prev.avgCycle, true, v => this.fmtDuration(v))],
+      ['Delay incidents', cur.incidents, prev.incidents, delta(cur.incidents, prev.incidents, true, v => v)],
+    ].map(r => `<tr><td>${r[0]}</td><td class="c"><b>${r[1]}</b></td><td class="c">${r[2]}</td><td class="c">${r[3]}</td></tr>`).join('') : '';
+
+    // ── Exceptions / notes ──
+    const holdRows = onHoldList.map(d => { const s = this.state.stoppedDispatches[d.id] || {};
+      return `<tr><td>${dispLabel(d)}</td><td>${esc(s.remark || '—')}</td><td>${esc(s.username || '—')}</td></tr>`; }).join('');
+    const ackRows = (acks || []).map(a => `<tr><td class="nw">${fmtClock(a.created_at)}</td><td>${esc(a.alert_message || a.alert_key || '')}</td><td>${esc(a.response || '')}</td><td>${esc(a.username || '—')}</td></tr>`).join('');
+    const remarkRows = dispRemarks.filter(r => !String(r.remark_text || '').startsWith('[Delay/Gap Exclusion]'))
+      .map(r => `<tr><td>${dispLabel(dispById[r.dispatch_id])}</td><td>${esc(r.remark_text || '')}</td><td>${esc(r.created_by || '—')}</td><td class="nw">${fmtClock(r.created_at)}</td></tr>`).join('');
+    const chartRemRows = (chartRem || []).map(r => `<tr><td class="nw">${esc(hourLabels[r.bucket] ?? r.bucket)}</td><td>${esc(r.remark || '')}</td></tr>`).join('');
+
+    // ── Priority flags ──
     const urgent = disps.filter(d => d.priority === 'urgent');
     const high = disps.filter(d => d.priority === 'high');
+    const chips = (arr, cls) => arr.map(d => `<span class="chip ${cls}">${esc(d.truck_type)} ${esc(d.dispatch_number)}${d.loaded_checked ? ' ✓' : ''}</span>`).join('');
 
-    const mmdd = rdd?.rdd_date ? rdd.rdd_date.slice(5) : rdd?.rdd_date;
-    container.innerHTML = `
-      <div id="eod-printable" class="space-y-5">
-        <div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-6">
-          <div class="text-xs text-slate-400 uppercase tracking-widest font-bold mb-1">End-of-Day Report</div>
-          <div class="text-2xl font-extrabold text-blue-700 dark:text-blue-400 mb-1">RDD ${mmdd}</div>
-          <div class="text-sm text-slate-500 dark:text-slate-400">Generated: ${new Date().toLocaleString('en-PH')}</div>
-        </div>
-        <div class="grid grid-cols-4 gap-3">
-          ${[
-            { l:'Plan', v: plan },
-            { l:'Added', v: total },
-            { l:'Loaded ✓', v: loaded, c:'text-emerald-600' },
-            { l:'Pending', v: pending, c: pending > 0 ? 'text-amber-600' : 'text-emerald-600' },
-          ].map(c => `<div class="bg-white dark:bg-slate-900 border dark:border-slate-800 rounded-xl shadow p-4">
-            <div class="text-xs text-slate-500">${c.l}</div>
-            <div class="text-2xl font-bold ${c.c||''}">${c.v}</div>
-          </div>`).join('')}
-        </div>
-        ${avgPickDur !== null ? `<div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-4">
-          <div class="text-xs font-extrabold text-slate-500 tracking-widest mb-3 flex items-center gap-2">
-            <span class="inline-block w-2.5 h-2.5 rounded-full" style="background:#0284c7"></span>START PICK
-            <span class="mx-1 text-slate-300">→</span>
-            <span class="inline-block w-2.5 h-2.5 rounded-full" style="background:#16a34a"></span>END PICK — DURATION
-          </div>
-          <div class="grid grid-cols-3 gap-3 text-center">
-            <div><div class="text-xs text-slate-400 mb-1">Avg Duration</div><div class="text-xl font-bold" style="color:#0284c7">${this.fmtDuration(avgPickDur)}</div></div>
-            <div><div class="text-xs text-slate-400 mb-1">Fastest</div><div class="text-xl font-bold" style="color:#16a34a">${this.fmtDuration(minPickDur)}</div></div>
-            <div><div class="text-xs text-slate-400 mb-1">Slowest</div><div class="text-xl font-bold text-amber-600">${this.fmtDuration(maxPickDur)}</div></div>
-          </div>
-          <div class="mt-3 text-xs text-slate-400 text-center">${pickDurs.length} dispatch${pickDurs.length !== 1 ? 'es' : ''} with complete pick timing</div>
-        </div>` : ''}
-        <div class="grid grid-cols-3 gap-5">
-          <div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-4 col-span-1">
-            <div class="text-xs font-extrabold text-slate-500 tracking-widest mb-3">MILESTONE COMPLETION</div>
-            <table class="w-full text-xs border-collapse">
-              <thead><tr class="bg-slate-50 dark:bg-slate-800">
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-left">Step</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">Done</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">Pending</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">%</th>
-              </tr></thead>
-              <tbody>${stepRows}</tbody>
-            </table>
-          </div>
-          <div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-4">
-            <div class="text-xs font-extrabold text-slate-500 tracking-widest mb-3">PICKER SUMMARY</div>
-            <table class="w-full text-xs border-collapse">
-              <thead><tr class="bg-slate-50 dark:bg-slate-800">
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-left">Name</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">Picked</th>
-              </tr></thead>
-              <tbody>${pickerRows}</tbody>
-            </table>
-          </div>
-          <div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-4">
-            <div class="text-xs font-extrabold text-slate-500 tracking-widest mb-3">CHECKER SUMMARY</div>
-            <table class="w-full text-xs border-collapse">
-              <thead><tr class="bg-slate-50 dark:bg-slate-800">
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-left">Name</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">Checked</th>
-              </tr></thead>
-              <tbody>${checkerRows}</tbody>
-            </table>
-          </div>
-        </div>
-        <div class="grid grid-cols-2 gap-5">
-          <div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-4">
-            <div class="text-xs font-extrabold text-slate-500 tracking-widest mb-3">TRUCK UTILIZATION</div>
-            <table class="w-full text-xs border-collapse">
-              <thead><tr class="bg-slate-50 dark:bg-slate-800">
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-left">Type</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">Total</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">Dispatched</th>
-                <th class="border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-center">Cancelled</th>
-              </tr></thead>
-              <tbody>${truckRows || '<tr><td colspan="4" class="px-3 py-2 text-slate-400 italic text-center">No trucks</td></tr>'}</tbody>
-            </table>
-          </div>
-          <div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-4">
-            <div class="text-xs font-extrabold text-slate-500 tracking-widest mb-3">PRIORITY FLAGS</div>
-            ${urgent.length === 0 && high.length === 0
-              ? '<div class="text-slate-400 italic text-sm text-center py-4">No priority flags set</div>'
-              : `${urgent.length > 0 ? `<div class="mb-2"><div class="text-xs font-bold text-red-600 mb-1">🔴 URGENT (${urgent.length})</div><div class="text-xs space-y-1">${urgent.map(d => `<span class="inline-block bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300 px-2 py-0.5 rounded mr-1">${d.truck_type} ${d.dispatch_number}${d.loaded_checked ? ' ✓' : ''}</span>`).join('')}</div></div>` : ''}
-              ${high.length > 0 ? `<div><div class="text-xs font-bold text-orange-500 mb-1">🟠 HIGH (${high.length})</div><div class="text-xs space-y-1">${high.map(d => `<span class="inline-block bg-orange-100 text-orange-700 dark:bg-orange-900 dark:text-orange-300 px-2 py-0.5 rounded mr-1">${d.truck_type} ${d.dispatch_number}${d.loaded_checked ? ' ✓' : ''}</span>`).join('')}</div></div>` : ''}`
-            }
-          </div>
-        </div>
-        <div class="bg-white dark:bg-slate-900 rounded-xl shadow border dark:border-slate-800 p-4">
-          <div class="text-xs font-extrabold text-slate-500 tracking-widest mb-2">OVERALL LOADING PROGRESS</div>
-          <div class="flex items-center gap-3">
-            <div class="flex-1 bg-slate-200 dark:bg-slate-700 rounded-full h-5">
-              <div class="bg-blue-600 h-5 rounded-full transition-all text-white text-xs font-bold flex items-center justify-center" style="width:${pct}%;min-width:2.5rem">${pct}%</div>
-            </div>
-            <span class="font-bold text-lg">${loaded} / ${total}</span>
-          </div>
-        </div>
-      </div>`;
+    // ── Headline ──
+    const hl = [`RDD ${esc(mmdd)}: ${loaded} of ${total} dispatches loaded (${pct}%)`];
+    if (plan) hl.push(total === plan ? 'on plan' : `${total > plan ? '+' : ''}${total - plan} vs plan of ${plan}`);
+    let headline = hl.join(', ') + '.';
+    headline += pending || onHold ? ` ${pending} still pending${onHold ? ` and ${onHold} on hold` : ''}.` : ' Nothing carried over.';
+    if (lastLoad) headline += ` Last load at ${fmtClock(lastLoad)}.`;
+    headline += ` ${incidents} delay incident${incidents !== 1 ? 's' : ''}${gapList.length ? `, worst at ${esc(this.GAP_STEP_NAMES[gapList[0].a])} → ${esc(this.GAP_STEP_NAMES[gapList[0].b])}` : ''}.`;
+
+    const user = this.state.currentUser?.username || '—';
+    const sec = (title, body, cls) => `<div class="eod-card ${cls || ''}"><div class="eod-h">${title}</div>${body}</div>`;
+    const tbl = (head, rows, empty) => rows
+      ? `<table class="eod-t"><thead><tr>${head.map((h, i) => `<th${i ? ' class="c"' : ''}>${h}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="muted c" style="padding:10px">${empty}</div>`;
+
+    const hourRows = hourly.map((h, i) => (h.pick || h.pgi || h.checking || h.loaded) ? `<tr><td class="nw">${esc(hourLabels[i])}</td><td class="c">${h.pick}</td><td class="c">${h.pgi}</td><td class="c">${h.checking}</td>
+      <td><div class="bar"><div style="width:${Math.round(h.loaded / maxLoadedHr * 100)}%;background:#16a34a"></div></div><span class="pc">${h.loaded}</span></td></tr>` : '').join('');
+
+    const css = `<style>
+      #eod-printable{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1e293b;font-size:12px}
+      #eod-printable .eod-card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-bottom:14px;break-inside:avoid}
+      #eod-printable .eod-h{font-size:10px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#64748b;margin-bottom:8px}
+      #eod-printable .eod-title{font-size:24px;font-weight:800;color:#1d4ed8}
+      #eod-printable .eod-sub{color:#64748b;margin-top:2px}
+      #eod-printable .eod-head{font-size:13px;line-height:1.5;margin-top:8px;padding:8px 10px;background:#eff6ff;border-left:3px solid #2563eb;border-radius:4px}
+      #eod-printable .grid{display:grid;gap:12px;margin-bottom:14px}
+      #eod-printable .g5{grid-template-columns:repeat(5,1fr)}#eod-printable .g3{grid-template-columns:repeat(3,1fr)}
+      #eod-printable .g2{grid-template-columns:repeat(2,1fr)}#eod-printable .g4{grid-template-columns:repeat(4,1fr)}
+      #eod-printable .grid .eod-card{margin-bottom:0}
+      #eod-printable .kpi-l{font-size:11px;color:#64748b}#eod-printable .kpi-v{font-size:26px;font-weight:800;line-height:1.2}
+      #eod-printable .eod-t{width:100%;border-collapse:collapse}
+      #eod-printable .eod-t th,#eod-printable .eod-t td{border:1px solid #e2e8f0;padding:4px 8px;text-align:left;vertical-align:top}
+      #eod-printable .eod-t th{background:#f8fafc;font-size:10px;text-transform:uppercase;color:#475569}
+      #eod-printable .c{text-align:center !important}#eod-printable .muted{color:#94a3b8}#eod-printable .nw{white-space:nowrap}
+      #eod-printable .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
+      #eod-printable .bar{display:inline-block;vertical-align:middle;width:70%;height:7px;background:#e2e8f0;border-radius:4px;overflow:hidden}
+      #eod-printable .bar div{height:7px}#eod-printable .pc{font-size:10px;margin-left:6px;font-weight:700}
+      #eod-printable .chip{display:inline-block;padding:2px 8px;border-radius:5px;margin:0 4px 4px 0;font-size:11px}
+      #eod-printable .chip.u{background:#fee2e2;color:#b91c1c}#eod-printable .chip.h{background:#ffedd5;color:#c2410c}
+      #eod-printable .rec{padding:6px 10px;margin-bottom:6px;background:#fffbeb;border-left:3px solid #f59e0b;border-radius:4px}
+      #eod-printable .sign{display:grid;grid-template-columns:1fr 1fr;gap:40px;margin-top:26px}
+      #eod-printable .sign div{border-top:1px solid #94a3b8;padding-top:4px;color:#64748b;font-size:11px}
+      .dark #eod-printable{color:#e2e8f0}
+      .dark #eod-printable .eod-card{background:#0f172a;border-color:#334155}
+      .dark #eod-printable .eod-t th{background:#1e293b;color:#cbd5e1}
+      .dark #eod-printable .eod-t th,.dark #eod-printable .eod-t td{border-color:#334155}
+      .dark #eod-printable .eod-head{background:#1e293b}
+      .dark #eod-printable .rec{background:#292524}
+      @media (max-width:900px){#eod-printable .g5,#eod-printable .g4,#eod-printable .g3{grid-template-columns:repeat(2,1fr)}}
+    </style>`;
+
+    container.innerHTML = css + `<div id="eod-printable">
+      <div class="eod-card">
+        <div class="eod-h">End-of-Day Report</div>
+        <div class="eod-title">RDD ${esc(mmdd)}</div>
+        <div class="eod-sub">Generated ${esc(new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' }))} · by ${esc(user)}</div>
+        <div class="eod-head">${headline}</div>
+      </div>
+
+      <div class="grid g5">
+        ${[
+          ['Plan', plan, ''], ['Added', total, ''], ['Loaded ✓', loaded, '#16a34a'],
+          ['Pending', pending, pending > 0 ? '#d97706' : '#16a34a'], ['On Hold', onHold, onHold > 0 ? '#7c3aed' : '#94a3b8'],
+        ].map(c => `<div class="eod-card"><div class="kpi-l">${c[0]}</div><div class="kpi-v" style="color:${c[2] || 'inherit'}">${c[1]}</div></div>`).join('')}
+      </div>
+
+      ${sec('Overall loading progress', `<div><div class="bar" style="width:85%;height:16px"><div style="width:${pct}%;height:16px;background:#2563eb"></div></div> <b style="margin-left:8px;font-size:16px">${loaded} / ${total} (${pct}%)</b></div>`)}
+
+      ${sec('Carry-over — not loaded (pending time excludes breaks)', tbl(
+        ['Type', 'Dispatch', 'Last milestone', 'Status', 'Pending', 'Bay'],
+        carry.map(({ d, info }) => `<tr><td>${esc(d.truck_type)}${d.priority === 'urgent' ? ' 🔴' : d.priority === 'high' ? ' 🟠' : ''}</td><td>${esc(d.dispatch_number)}</td>
+          <td>${info.step ? esc(stepName(info.step)) : '<span class="muted">Not started</span>'}</td><td>${esc(info.label || '')}</td>
+          <td class="c">${info.elapsed ? this.fmtDuration(info.elapsed) : '—'}</td><td class="c">${esc(d.bay_location || '—')}</td></tr>`).join(''),
+        'Nothing pending — all dispatches loaded or on hold.'))}
+
+      <div class="grid g2">
+        ${sec('Milestone completion', `<table class="eod-t"><thead><tr><th>Step</th><th class="c">Done</th><th class="c">Open</th><th>%</th></tr></thead><tbody>${stepRows}</tbody></table>`)}
+        ${sec('Cycle timing', `
+          <table class="eod-t"><tbody>
+            <tr><td>First pick started</td><td class="c"><b>${fmtClock(firstPick)}</b></td></tr>
+            <tr><td>Last load</td><td class="c"><b>${fmtClock(lastLoad)}</b></td></tr>
+            <tr><td>Peak loading hour</td><td class="c"><b>${peakLoaded ? esc(hourLabels[peakIdx]) + ' (' + peakLoaded + ')' : '—'}</b></td></tr>
+            <tr><td>Pick duration avg / fastest / slowest</td><td class="c">${pickDurs.length ? `<b>${this.fmtDuration(avg(pickDurs))}</b> / ${this.fmtDuration(Math.min(...pickDurs))} / ${this.fmtDuration(Math.max(...pickDurs))}` : '—'}</td></tr>
+            <tr><td>Full cycle (Start Pick → Loaded) avg / fastest / slowest</td><td class="c">${cycleVals.length ? `<b>${this.fmtDuration(avg(cycleVals))}</b> / ${this.fmtDuration(Math.min(...cycleVals))} / ${this.fmtDuration(Math.max(...cycleVals))}` : '—'}</td></tr>
+          </tbody></table>`)}
+      </div>
+
+      ${sec('Step-by-step timing (break-adjusted)', `<table class="eod-t"><thead><tr><th>Step gap</th><th class="c">Avg</th><th class="c">Fastest</th><th class="c">Slowest</th><th class="c">Count</th><th class="c">Threshold</th></tr></thead><tbody>${timingRows}</tbody></table>`)}
+
+      ${sec(`Delay / gap incidents — ${incidents} of ${evaluated} step gaps (${incRate}%)`,
+        (incRows ? tbl(['Step gap', 'Incidents', 'Worst gap', 'Worst dispatch'], incRows) : '<div class="muted c" style="padding:8px">No delay incidents recorded.</div>')
+        + (recs.length ? `<div style="margin-top:10px"><div class="eod-h">Recommendations (${recThreshold}+ incidents on a step)</div>${recs.map(g => `<div class="rec"><b>${esc(this.GAP_STEP_NAMES[g.a])} → ${esc(this.GAP_STEP_NAMES[g.b])}</b> · ${g.incidents} incidents — ${esc(this.RECOMMENDED_ACTIONS[`${g.a}__${g.b}`] || '')}</div>`).join('')}</div>` : '')
+        + (exclRows ? `<div style="margin-top:10px"><div class="eod-h">Excluded from computation</div>${tbl(['Dispatch', 'Reason', 'By'], exclRows)}</div>` : ''))}
+
+      ${prev ? sec(`Comparison vs previous RDD (${esc(prevRdd.rdd_date.slice(5))})`, tbl(['Metric', 'This RDD', 'Previous', 'Change'], cmpRows)) : ''}
+
+      ${sec('Exceptions & notes',
+        `<div class="eod-h">On hold (${onHold})</div>${tbl(['Dispatch', 'Reason', 'By'], holdRows, 'No dispatches on hold.')}
+         <div class="eod-h" style="margin-top:10px">Alert responses (${(acks || []).length})</div>${tbl(['Time', 'Alert', 'Response', 'By'], ackRows, 'No alert responses logged.')}
+         <div class="eod-h" style="margin-top:10px">Dispatch remarks</div>${tbl(['Dispatch', 'Remark', 'By', 'Time'], remarkRows, 'No dispatch remarks.')}
+         <div class="eod-h" style="margin-top:10px">Chart remarks</div>${tbl(['Hour', 'Remark'], chartRemRows, 'No chart remarks.')}`)}
+
+      ${sec('Hourly throughput (5:00 → 4:59)', tbl(['Hour', 'Picked', 'PGI', 'Checked', 'Loaded'], hourRows, 'No timestamps yet.'))}
+
+      <div class="grid g4">
+        ${personTable('Pickers', 'pick_assigned_names', 'pick_start_timestamp', 'pick_timestamp', true)}
+        ${personTable('Staging', 'staging_assigned_names')}
+        ${personTable('Pullers', 'pulling_assigned_names')}
+        ${personTable('Checkers', 'checking_assigned_names')}
+      </div>
+
+      <div class="grid g2">
+        ${sec('Truck supply vs demand', `<table class="eod-t"><thead><tr><th>Type</th><th class="c">Demand</th><th class="c">Trucks</th><th class="c">Repeat trips</th><th class="c">Dispatched</th><th class="c">Cancelled</th><th class="c">Balance</th></tr></thead><tbody>${truckRows}</tbody></table>`)}
+        ${sec('Bay usage', `<table class="eod-t"><thead><tr><th>Bay</th><th class="c">Dispatches</th><th class="c">Loaded</th></tr></thead><tbody>${bayRows}</tbody></table>`)}
+      </div>
+
+      ${sec('Priority flags', (!urgent.length && !high.length) ? '<div class="muted c" style="padding:8px">No priority flags set</div>'
+        : `${urgent.length ? `<div><b style="color:#b91c1c">URGENT (${urgent.length})</b><div style="margin-top:4px">${chips(urgent, 'u')}</div></div>` : ''}${high.length ? `<div><b style="color:#c2410c">HIGH (${high.length})</b><div style="margin-top:4px">${chips(high, 'h')}</div></div>` : ''}`)}
+
+      <div class="eod-card">
+        <div class="eod-h">Sign-off</div>
+        <div class="eod-sub">Prepared by <b>${esc(user)}</b> · ${esc(new Date().toLocaleString('en-PH', { timeZone: 'Asia/Manila' }))}</div>
+        <div class="sign"><div>Prepared by (signature)</div><div>Reviewed by (signature)</div></div>
+      </div>
+    </div>`;
   },
   printEODReport() {
     const el = document.getElementById('eod-printable');
     if (!el) return alert('Generate a report first.');
-    const w = window.open('','_blank');
-    w.document.write(`<html><head><title>EOD Report</title>
-      <style>body{font-family:sans-serif;color:#1e293b;background:#fff;padding:1.5rem}
-      table{border-collapse:collapse;width:100%}th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left}
-      th{background:#f8fafc;font-size:11px;text-transform:uppercase}
-      .grid-cols-4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
-      .grid-cols-3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
-      .grid-cols-2{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin-bottom:16px}
-      .card{border:1px solid #e2e8f0;border-radius:8px;padding:16px;margin-bottom:0}
-      h2{color:#1d4ed8}@media print{.no-print{display:none}}</style>
-    </head><body>${el.innerHTML}</body></html>`);
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll('.no-print, [data-capture-hide="true"], .copy-btn-row, .chart-copy-btn').forEach(n => n.remove());
+    const styleEl = el.parentElement ? el.parentElement.querySelector('style') : null;
+    const css = styleEl ? styleEl.textContent.replace(/\.dark\s+#eod-printable[^}]*}/g, '') : '';
+    const title = `EOD Report — RDD ${(clone.querySelector('.eod-title')?.textContent || '').replace('RDD ', '')}`;
+    const w = window.open('', '_blank');
+    if (!w) return alert('Please allow pop-ups to print the report.');
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${this.escapeHtml(title)}</title>
+      <style>body{margin:0;padding:16px;background:#fff}${css}
+      @page{size:A4;margin:10mm}@media print{body{padding:0}#eod-printable .eod-card{box-shadow:none}
+      #eod-printable *{-webkit-print-color-adjust:exact;print-color-adjust:exact}}</style>
+    </head><body><div id="eod-printable">${clone.innerHTML}</div></body></html>`);
     w.document.close();
     w.focus();
     setTimeout(() => w.print(), 400);
@@ -7483,7 +7651,7 @@ const App = {
           const stagedToPgiMs = (stagedTs && pgiTs) ? this.adjustedDurationMs(stagedTs, pgiTs) : null;
           const isAdvancePicked = (Number.isFinite(pickToPgiMs) && pickToPgiMs > SIXTEEN_HOURS_MS)
             || (Number.isFinite(stagedToPgiMs) && stagedToPgiMs > SIXTEEN_HOURS_MS);
-          rows.push({ dispatchId: d.id, pairKey: key, isIncident: !isAdvancePicked && gapMs > thresholdMin * 60000, isExcluded });
+          rows.push({ dispatchId: d.id, pairKey: key, gapMs, isIncident: !isAdvancePicked && gapMs > thresholdMin * 60000, isExcluded });
           return;
         }
 
@@ -7492,7 +7660,7 @@ const App = {
         if (!tsA || !tsB) return;
         const gapMs = this.adjustedDurationMs(tsA, tsB);
         if (!Number.isFinite(gapMs) || gapMs < 0) return;
-        rows.push({ dispatchId: d.id, pairKey: key, isIncident: gapMs > thresholdMin * 60000 && !(key === 'pick__staging' && gapMs > SIXTEEN_HOURS_MS), isExcluded });
+        rows.push({ dispatchId: d.id, pairKey: key, gapMs, isIncident: gapMs > thresholdMin * 60000 && !(key === 'pick__staging' && gapMs > SIXTEEN_HOURS_MS), isExcluded });
       });
     });
     return { rows, dispatchesById };
